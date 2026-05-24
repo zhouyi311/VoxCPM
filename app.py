@@ -2,8 +2,13 @@ import os
 import re
 import sys
 import logging
+import shutil
+import torch
+import gc
+import datetime
 import numpy as np
 import gradio as gr
+import soundfile as sf
 from typing import Optional, Tuple
 from funasr import AutoModel
 from pathlib import Path
@@ -16,9 +21,74 @@ from voxcpm.model.utils import resolve_runtime_device
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)],
+    handlers=[logging.StreamHandler(sys.stderr)],
 )
 logger = logging.getLogger(__name__)
+
+# --- IO Setup ---
+IO_INPUT_DIR = Path("io/input")
+IO_OUTPUT_DIR = Path("io/output")
+IO_MODEL_DIR = Path("io/model")
+IO_INPUT_DIR.mkdir(parents=True, exist_ok=True)
+IO_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+IO_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+
+ORIGINAL_HF_HOME = os.environ.get("HF_HOME")
+ORIGINAL_MS_CACHE = os.environ.get("MODELSCOPE_CACHE")
+
+def get_input_audio_choices():
+    if not IO_INPUT_DIR.exists():
+        return []
+    files = [f.name for f in IO_INPUT_DIR.iterdir() if f.is_file() and f.suffix.lower() in ['.wav', '.mp3', '.flac', '.ogg', '.m4a']]
+    return sorted(files)
+
+def sanitize_filename(name: str) -> str:
+    return re.sub(r'[\\/*?:"<>|]', "", name)
+
+# --- Model Management Helpers ---
+def get_hf_cache_dir(custom_dir=None):
+    return custom_dir if custom_dir else os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface/hub"))
+
+def get_ms_cache_dir(custom_dir=None):
+    return custom_dir if custom_dir else os.environ.get("MODELSCOPE_CACHE", os.path.expanduser("~/.cache/modelscope/hub"))
+
+def get_models_info(demo_instance):
+    return {
+        "TTS (VoxCPM)": {"id": demo_instance._model_id, "type": "hf"},
+        "ASR (SenseVoice)": {"id": demo_instance.asr_model_id, "type": "ms"},
+        "Denoise (ZipEnhancer)": {"id": "iic/speech_zipenhancer_ans_multiloss_16k_base", "type": "ms"}
+    }
+
+def check_all_status(storage_loc, demo_instance):
+    hf_cache = str(IO_MODEL_DIR / "huggingface") if storage_loc == "io/model" else None
+    ms_cache = str(IO_MODEL_DIR / "modelscope") if storage_loc == "io/model" else None
+
+    data = []
+    for name, info in get_models_info(demo_instance).items():
+        m_id = info["id"]
+        if os.path.isdir(m_id) or os.path.isabs(m_id):
+            status = "✅ Local Path"
+            path = m_id
+        elif info["type"] == "hf":
+            c = get_hf_cache_dir(hf_cache)
+            folder = "models--" + m_id.replace("/", "--")
+            path = os.path.join(c, folder)
+            snap_dir = os.path.join(path, "snapshots")
+            status = "✅ Cached" if os.path.exists(snap_dir) and len(os.listdir(snap_dir)) > 0 else "❌ Missing"
+        else:
+            c = get_ms_cache_dir(ms_cache)
+            path = os.path.join(c, m_id)
+            status = "✅ Cached" if os.path.exists(path) and len(os.listdir(path)) > 0 else "❌ Missing"
+
+        data.append([name, m_id, status, path])
+    return data
+
+# Global System Check for FlashAttention on startup
+try:
+    import flash_attn
+    print("⚡ System Check: flash_attn library is INSTALLED and will be used automatically by PyTorch SDPA.", file=sys.stderr, flush=True)
+except ImportError:
+    print("⚠️ System Check: flash_attn library is MISSING. SDPA will use Math/MemEfficient fallback.", file=sys.stderr, flush=True)
 
 # ---------- Inline i18n (en + zh-CN only) ----------
 
@@ -97,6 +167,8 @@ _EXAMPLES_FOOTER_ZH = (
 _I18N_TRANSLATIONS = {
     "en": {
         "reference_audio_label": "🎤 Reference Audio (optional — upload for cloning)",
+        "input_dropdown_label": "📁 Select from previously uploaded (io/input)",
+        "refresh_btn": "🔄 Refresh",
         "show_prompt_text_label": "🎙️ Ultimate Cloning Mode (transcript-guided cloning)",
         "show_prompt_text_info": "Auto-transcribes reference audio for every vocal nuance reproduced. Control Instruction will be disabled when active.",
         "prompt_text_label": "Transcript of Reference Audio (auto-filled via ASR, editable)",
@@ -115,11 +187,15 @@ _I18N_TRANSLATIONS = {
         "cfg_info": "Higher → closer to the prompt / reference; lower → more creative variation",
         "dit_steps_label": "LocDiT flow-matching steps",
         "dit_steps_info": "LocDiT flow-matching steps — more steps → maybe better audio quality, but slower",
+        "download_btn": "⬇️ Download",
+        "delete_btn": "🗑️ Delete",
         "usage_instructions": _USAGE_INSTRUCTIONS_EN,
         "examples_footer": _EXAMPLES_FOOTER_EN,
     },
     "zh-CN": {
         "reference_audio_label": "🎤 参考音频（可选 — 上传后用于克隆）",
+        "input_dropdown_label": "📁 从已上传的文件中选择 (io/input)",
+        "refresh_btn": "🔄 刷新",
         "show_prompt_text_label": "🎙️ 极致克隆模式（基于文本引导的极致克隆）",
         "show_prompt_text_info": "自动识别参考音频文本，完整还原音色、节奏、情感等全部声音细节。开启后 Control Instruction 将暂时禁用",
         "prompt_text_label": "参考音频内容文本（ASR 自动填充，可手动编辑）",
@@ -138,6 +214,8 @@ _I18N_TRANSLATIONS = {
         "cfg_info": "数值越高 → 越贴合提示/参考音色；数值越低 → 生成风格更自由",
         "dit_steps_label": "LocDiT 流匹配迭代步数",
         "dit_steps_info": "LocDiT 流匹配生成迭代步数 — 步数越多 → 可能生成更好的音频质量，但速度变慢",
+        "download_btn": "⬇️ 下载",
+        "delete_btn": "🗑️ 删除",
         "usage_instructions": _USAGE_INSTRUCTIONS_ZH,
         "examples_footer": _EXAMPLES_FOOTER_ZH,
     },
@@ -207,6 +285,10 @@ _CUSTOM_CSS = """
 .switch-toggle input[type="checkbox"]:checked::after {
     transform: translateX(20px);
 }
+
+#input-dropdown-row {
+    align-items: flex-end;
+}
 """
 
 _APP_THEME = gr.themes.Soft(
@@ -232,23 +314,58 @@ class VoxCPMDemo:
         self.voxcpm_model: Optional[voxcpm.VoxCPM] = None
         self._model_id = model_id
 
-    def get_or_load_voxcpm(self) -> voxcpm.VoxCPM:
-        if self.voxcpm_model is not None:
+    def get_or_load_voxcpm(self, storage_loc="System Cache") -> voxcpm.VoxCPM:
+        if self.voxcpm_model is not None and getattr(self, "current_storage", None) == storage_loc:
             return self.voxcpm_model
-        logger.info(f"Loading model: {self._model_id}")
+
+        if self.voxcpm_model is not None:
+            logger.info("Storage location changed, unloading previous TTS model...")
+            del self.voxcpm_model
+            gc.collect()
+            if torch.cuda.is_available(): torch.cuda.empty_cache()
+            self.voxcpm_model = None
+
+        self.current_storage = storage_loc
+        hf_cache = str(IO_MODEL_DIR / "huggingface") if storage_loc == "io/model" else None
+        ms_cache = str(IO_MODEL_DIR / "modelscope") if storage_loc == "io/model" else None
+
+        if ms_cache:
+            os.environ["MODELSCOPE_CACHE"] = str(Path(ms_cache).absolute())
+        else:
+            if ORIGINAL_MS_CACHE: os.environ["MODELSCOPE_CACHE"] = ORIGINAL_MS_CACHE
+            else: os.environ.pop("MODELSCOPE_CACHE", None)
+
+        logger.info(f"Loading TTS model: {self._model_id} from {storage_loc}")
         self.voxcpm_model = voxcpm.VoxCPM.from_pretrained(
             self._model_id,
             optimize=self.optimize,
             device=self.device,
+            cache_dir=hf_cache
         )
-        logger.info("Model loaded successfully.")
+        logger.info("TTS model loaded successfully.")
         return self.voxcpm_model
 
-    def get_or_load_asr_model(self) -> AutoModel:
-        if self.asr_model is not None:
+    def get_or_load_asr_model(self, storage_loc="System Cache") -> AutoModel:
+        if self.asr_model is not None and getattr(self, "current_asr_storage", None) == storage_loc:
             return self.asr_model
+
+        if self.asr_model is not None:
+            logger.info("Storage location changed, unloading previous ASR model...")
+            del self.asr_model
+            gc.collect()
+            if torch.cuda.is_available(): torch.cuda.empty_cache()
+            self.asr_model = None
+
+        self.current_asr_storage = storage_loc
+        ms_cache = str(IO_MODEL_DIR / "modelscope") if storage_loc == "io/model" else None
+        if ms_cache:
+            os.environ["MODELSCOPE_CACHE"] = str(Path(ms_cache).absolute())
+        else:
+            if ORIGINAL_MS_CACHE: os.environ["MODELSCOPE_CACHE"] = ORIGINAL_MS_CACHE
+            else: os.environ.pop("MODELSCOPE_CACHE", None)
+
         logger.info(
-            f"Loading ASR model: {self.asr_model_id} on device: {self.asr_device}"
+            f"Loading ASR model: {self.asr_model_id} from {storage_loc} on device: {self.asr_device}"
         )
         self.asr_model = AutoModel(
             model=self.asr_model_id,
@@ -259,10 +376,10 @@ class VoxCPMDemo:
         logger.info("ASR model loaded successfully.")
         return self.asr_model
 
-    def prompt_wav_recognition(self, prompt_wav: Optional[str]) -> str:
+    def prompt_wav_recognition(self, prompt_wav: Optional[str], storage_loc="System Cache") -> str:
         if prompt_wav is None:
             return ""
-        res = self.get_or_load_asr_model().generate(
+        res = self.get_or_load_asr_model(storage_loc).generate(
             input=prompt_wav,
             language="auto",
             use_itn=True,
@@ -303,8 +420,9 @@ class VoxCPMDemo:
         do_normalize: bool = True,
         denoise: bool = True,
         inference_timesteps: int = 10,
+        storage_loc: str = "System Cache",
     ) -> Tuple[int, np.ndarray]:
-        current_model = self.get_or_load_voxcpm()
+        current_model = self.get_or_load_voxcpm(storage_loc)
 
         text = (text_input or "").strip()
         if len(text) == 0:
@@ -336,7 +454,9 @@ class VoxCPMDemo:
             denoise=denoise,
             inference_timesteps=inference_timesteps,
         )
+
         wav = current_model.generate(**generate_kwargs)
+
         return (current_model.tts_model.sample_rate, wav)
 
 
@@ -355,6 +475,7 @@ def create_demo_interface(demo: VoxCPMDemo):
         do_normalize: bool,
         denoise: bool,
         dit_steps: int,
+        storage_loc: str,
     ):
         actual_prompt_text = prompt_text_value.strip() if use_prompt_text else ""
         actual_control = "" if use_prompt_text else control_instruction
@@ -367,7 +488,36 @@ def create_demo_interface(demo: VoxCPMDemo):
             do_normalize=do_normalize,
             denoise=denoise,
             inference_timesteps=int(dit_steps),
+            storage_loc=storage_loc,
         )
+
+        # ====== IO / OUTPUT / INPUT LOGIC ======
+        ref_basename = ""
+        if ref_wav and os.path.exists(ref_wav):
+            ref_basename = Path(ref_wav).name
+            # 复制到 input 文件夹（如果尚未存在）
+            if Path(ref_wav).parent.absolute() != IO_INPUT_DIR.absolute():
+                new_ref_path = IO_INPUT_DIR / ref_basename
+                try:
+                    shutil.copy2(ref_wav, new_ref_path)
+                except Exception as e:
+                    logger.warning(f"Failed to copy uploaded audio to {new_ref_path}: {e}")
+
+        # 构造输出文件名: yymmdd-hhmmss_上传的克隆文件文件名(如果有）_使用instruction的前10个字符
+        timestamp = datetime.datetime.now().strftime("%y%m%d-%H%M%S")
+        ref_part = f"_{Path(ref_basename).stem}" if ref_basename else ""
+        
+        instr_part = actual_control[:10].strip() if actual_control else text[:10].strip()
+        instr_part = sanitize_filename(instr_part)
+        instr_part = f"_{instr_part}" if instr_part else ""
+
+        out_filename = f"{timestamp}{ref_part}{instr_part}.wav"
+        out_filepath = IO_OUTPUT_DIR / out_filename
+
+        sf.write(str(out_filepath), wav_np, sr)
+        logger.info(f"Saved generated audio to: {out_filepath}")
+        # ========================================
+
         return (sr, wav_np)
 
     def _on_toggle_instant(checked):
@@ -382,18 +532,69 @@ def create_demo_interface(demo: VoxCPMDemo):
             gr.update(visible=True, interactive=True),
         )
 
-    def _run_asr_if_needed(checked, audio_path):
+    def _run_asr_if_needed(checked, audio_path, storage_loc):
         """Run ASR after the UI has updated. Only when toggled ON."""
         if not checked or not audio_path:
             return gr.update()
         try:
             logger.info("Running ASR on reference audio...")
-            asr_text = demo.prompt_wav_recognition(audio_path)
+            asr_text = demo.prompt_wav_recognition(audio_path, storage_loc)
             logger.info(f"ASR result: {asr_text[:60]}...")
             return gr.update(value=asr_text)
         except Exception as e:
             logger.warning(f"ASR recognition failed: {e}")
             return gr.update(value="")
+
+    # --- Model Manager Interactive Logic ---
+    def _update_status(loc):
+        return check_all_status(loc, demo)
+
+    def _download_target(target, loc):
+        hf_cache = str(IO_MODEL_DIR / "huggingface") if loc == "io/model" else None
+        ms_cache = str(IO_MODEL_DIR / "modelscope") if loc == "io/model" else None
+        log = ""
+        try:
+            from huggingface_hub import snapshot_download as hf_download
+            from modelscope.hub.snapshot_download import snapshot_download as ms_download
+            for name, info in get_models_info(demo).items():
+                if target != "All Models" and name != target:
+                    continue
+                m_id = info["id"]
+                if os.path.isdir(m_id) or os.path.isabs(m_id):
+                    log += f"⏩ Skipped {name}: It is an absolute local path ({m_id}).\n"
+                    continue
+                log += f"Downloading {name}...\n"
+                if info["type"] == "hf":
+                    hf_download(repo_id=m_id, cache_dir=hf_cache)
+                else:
+                    ms_download(model_id=m_id, cache_dir=ms_cache)
+                log += f"✅ {name} downloaded successfully.\n"
+        except Exception as e:
+            log += f"❌ Error: {e}\n"
+        return log, _update_status(loc)
+
+    def _delete_target(target, loc):
+        hf_cache = str(IO_MODEL_DIR / "huggingface") if loc == "io/model" else None
+        ms_cache = str(IO_MODEL_DIR / "modelscope") if loc == "io/model" else None
+        log = ""
+        try:
+            for name, info in get_models_info(demo).items():
+                if target != "All Models" and name != target:
+                    continue
+                m_id = info["id"]
+                if os.path.isdir(m_id) or os.path.isabs(m_id):
+                    log += f"⚠️ Protected: Cannot delete {name} as it is a local directory.\n"
+                    continue
+                
+                path = os.path.join(get_hf_cache_dir(hf_cache), "models--" + m_id.replace("/", "--")) if info["type"] == "hf" else os.path.join(get_ms_cache_dir(ms_cache), m_id)
+                if os.path.exists(path):
+                    shutil.rmtree(path)
+                    log += f"🗑️ Deleted {name} cache from {path}\n"
+                else:
+                    log += f"⏩ {name} cache not found, skipped.\n"
+        except Exception as e:
+            log += f"❌ Error: {e}\n"
+        return log, _update_status(loc)
 
     with gr.Blocks() as interface:
         gr.HTML(
@@ -402,10 +603,51 @@ def create_demo_interface(demo: VoxCPMDemo):
             "</div>"
         )
 
-        gr.Markdown(I18N("usage_instructions"))
+        with gr.Accordion("📖 Introduction：简介", open=False):
+            gr.Markdown(I18N("usage_instructions"))
+
+        with gr.Accordion("📦 Model Storage Management", open=False):
+            gr.Markdown("*Note: Ultimate Cloning Mode purely utilizes the ASR (SenseVoice) model for transcript extraction. No additional model is needed.*")
+            storage_radio = gr.Radio(
+                ["System Cache", "io/model"], 
+                value="System Cache", 
+                label="Storage / Usage Directory", 
+                info="Select where models are stored and LOADED from. Backend will seamlessly hot-reload on next generate.",
+                interactive=True
+            )
+            with gr.Row():
+                check_btn = gr.Button(I18N("refresh_btn"), scale=1)
+            status_board = gr.Dataframe(headers=["Component", "Model ID / Path", "Status", "Resolved Path"], value=_update_status("System Cache"), interactive=False)
+            with gr.Row():
+                with gr.Column(scale=2):
+                    target_model_dd = gr.Dropdown(
+                        choices=["All Models", "TTS (VoxCPM)", "ASR (SenseVoice)", "Denoise (ZipEnhancer)"],
+                        value="All Models", label="Target Model", interactive=True, scale=2
+                    )
+                with gr.Column(scale=1):
+                    with gr.Row():
+                        dl_btn = gr.Button(I18N("download_btn"), scale=1)
+                    with gr.Row():
+                        del_btn = gr.Button(I18N("delete_btn"), scale=1)
+            op_log = gr.Textbox(label="Operation Log", interactive=False, lines=4)
+
+            storage_radio.change(fn=_update_status, inputs=[storage_radio], outputs=[status_board])
+            check_btn.click(fn=lambda loc: ("Status refreshed.", _update_status(loc)), inputs=[storage_radio], outputs=[op_log, status_board])
+            dl_btn.click(fn=_download_target, inputs=[target_model_dd, storage_radio], outputs=[op_log, status_board])
+            del_btn.click(fn=_delete_target, inputs=[target_model_dd, storage_radio], outputs=[op_log, status_board])
 
         with gr.Row():
             with gr.Column():
+                with gr.Group():
+                    with gr.Row(elem_id="input-dropdown-row"):
+                        input_dropdown = gr.Dropdown(
+                            choices=get_input_audio_choices(),
+                            label=I18N("input_dropdown_label"),
+                            scale=1,
+                        )
+                        refresh_btn = gr.Button(I18N("refresh_btn"), scale=0, min_width=80)
+                        apply_btn = gr.Button("✅ Apply", scale=0, min_width=80)
+
                 reference_wav = gr.Audio(
                     sources=["upload", "microphone"],
                     type="filepath",
@@ -470,6 +712,7 @@ def create_demo_interface(demo: VoxCPMDemo):
 
             with gr.Column():
                 audio_output = gr.Audio(label=I18N("generated_audio_label"))
+                status_panel = gr.Markdown("⏳ **Status:** Waiting for generation...")
                 gr.Markdown(I18N("examples_footer"))
 
         show_prompt_text.change(
@@ -478,11 +721,35 @@ def create_demo_interface(demo: VoxCPMDemo):
             outputs=[prompt_text, control_instruction],
         ).then(
             fn=_run_asr_if_needed,
-            inputs=[show_prompt_text, reference_wav],
+            inputs=[show_prompt_text, reference_wav, storage_radio],
             outputs=[prompt_text],
         )
 
+        def load_selected_audio(filename):
+            if not filename:
+                return None
+            return str(IO_INPUT_DIR / filename)
+
+        apply_btn.click(
+            fn=load_selected_audio,
+            inputs=[input_dropdown],
+            outputs=[reference_wav]
+        )
+
+        def refresh_input_dropdown():
+            return gr.update(choices=get_input_audio_choices())
+
+        refresh_btn.click(
+            fn=refresh_input_dropdown,
+            inputs=[],
+            outputs=[input_dropdown]
+        )
+
         run_btn.click(
+            fn=lambda: gr.update(value="🏃 **Status:** Generation in progress, please wait..."),
+            inputs=[],
+            outputs=[status_panel]
+        ).then(
             fn=_generate,
             inputs=[
                 text,
@@ -494,10 +761,15 @@ def create_demo_interface(demo: VoxCPMDemo):
                 DoNormalizeText,
                 DoDenoisePromptAudio,
                 dit_steps,
+                storage_radio,
             ],
             outputs=[audio_output],
             show_progress=True,
             api_name="generate",
+        ).then(
+            fn=lambda: gr.update(value="✅ **Status:** Generation complete!"),
+            inputs=[],
+            outputs=[status_panel]
         )
 
     return interface
